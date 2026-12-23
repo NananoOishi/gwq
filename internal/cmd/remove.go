@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/d-kuro/gwq/internal/discovery"
 	"github.com/d-kuro/gwq/internal/finder"
@@ -24,13 +23,17 @@ var (
 
 // removeCmd represents the remove command.
 var removeCmd = &cobra.Command{
-	Use:     "remove [pattern]",
+	Use:     "remove [pattern...]",
 	Aliases: []string{"rm"},
 	Short:   "Delete worktree",
 	Long: `Delete a worktree from the repository.
 
 If no pattern is provided, shows a fuzzy finder to select the worktree.
 The pattern can match against branch name or path.
+
+Multiple patterns can be given to remove several worktrees at once. In that
+case each pattern must match exactly one worktree; an unmatched or ambiguous
+pattern aborts the command without removing anything.
 
 By default, only the worktree directory is removed and the branch is preserved.
 Use -b flag to also delete the branch after removing the worktree.
@@ -43,6 +46,9 @@ Use -g flag to always show all worktrees from the base directory.`,
 
   # Delete by pattern matching
   gwq remove feature/old
+
+  # Delete multiple worktrees at once
+  gwq remove feature/old feature/done bugfix/stale
 
   # Force delete even if dirty
   gwq remove -f feature/broken
@@ -110,7 +116,7 @@ func removeLocalWorktree(ctx *CommandContext, args []string) error {
 
 	var toRemove []models.Worktree
 
-	if len(args) > 0 {
+	if len(args) == 1 {
 		// Get all matching worktrees
 		matches, err := ctx.WorktreeManager.GetMatchingWorktrees(args[0])
 		if err != nil {
@@ -137,6 +143,18 @@ func removeLocalWorktree(ctx *CommandContext, args []string) error {
 			}
 			toRemove = selected
 		}
+	} else if len(args) > 1 {
+		matched, err := resolveExactMatches(args, func(p string) ([]models.Worktree, error) {
+			matches, err := ctx.WorktreeManager.GetMatchingWorktrees(p)
+			if err != nil {
+				return nil, err
+			}
+			return filterNonMainWorktrees(matches), nil
+		}, func(wt models.Worktree) string { return wt.Path })
+		if err != nil {
+			return err
+		}
+		toRemove = matched
 	} else {
 		selected, err := ctx.GetFinder().SelectMultipleWorktrees(nonMainWorktrees)
 		if err != nil {
@@ -193,6 +211,36 @@ func filterNonMainWorktrees(worktrees []models.Worktree) []models.Worktree {
 	return filtered
 }
 
+// resolveExactMatches maps each pattern to exactly one item using matchFn.
+// It fails fast: if any pattern matches zero or multiple items, nothing is
+// returned and an error naming the offending pattern is produced. This is used
+// when several patterns are given at once, where ambiguity must be rejected
+// rather than resolved interactively via a fuzzy finder. Distinct patterns that
+// resolve to the same item are collapsed via keyFn so an item is never returned
+// (and thus removed) twice.
+func resolveExactMatches[T any](patterns []string, matchFn func(string) ([]T, error), keyFn func(T) string) ([]T, error) {
+	var result []T
+	seen := make(map[string]bool)
+	for _, p := range patterns {
+		matches, err := matchFn(p)
+		if err != nil {
+			return nil, err
+		}
+		switch len(matches) {
+		case 0:
+			return nil, fmt.Errorf("no worktree found matching pattern: %s", p)
+		case 1:
+			if key := keyFn(matches[0]); !seen[key] {
+				seen[key] = true
+				result = append(result, matches[0])
+			}
+		default:
+			return nil, fmt.Errorf("multiple worktrees found matching pattern: %s", p)
+		}
+	}
+	return result, nil
+}
+
 func removeGlobalWorktree(ctx *CommandContext, args []string) error {
 	entries, err := discovery.DiscoverGlobalWorktrees(ctx.Config.Worktree.BaseDir)
 	if err != nil {
@@ -217,29 +265,11 @@ func removeGlobalWorktree(ctx *CommandContext, args []string) error {
 
 	var toRemove []*discovery.GlobalWorktreeEntry
 
-	if len(args) > 0 {
-		// Pattern matching
-		pattern := strings.ToLower(args[0])
-		var matches []*discovery.GlobalWorktreeEntry
-
-		for _, entry := range nonMainEntries {
-			branchLower := strings.ToLower(entry.Branch)
-			var repoName string
-			if entry.RepositoryInfo != nil {
-				repoName = strings.ToLower(entry.RepositoryInfo.Repository)
-			}
-
-			// Match against branch name, path, repo name, or repo:branch pattern
-			if strings.Contains(branchLower, pattern) ||
-				strings.Contains(strings.ToLower(entry.Path), pattern) ||
-				strings.Contains(repoName, pattern) ||
-				strings.Contains(repoName+":"+branchLower, pattern) {
-				matches = append(matches, entry)
-			}
-		}
+	if len(args) == 1 {
+		matches := discovery.FilterGlobalWorktrees(nonMainEntries, args[0])
 
 		if len(matches) == 0 {
-			return fmt.Errorf("no worktree matches pattern: %s", args[0])
+			return fmt.Errorf("no worktree found matching pattern: %s", args[0])
 		} else if len(matches) == 1 {
 			toRemove = matches
 		} else {
@@ -270,6 +300,14 @@ func removeGlobalWorktree(ctx *CommandContext, args []string) error {
 				}
 			}
 		}
+	} else if len(args) > 1 {
+		matched, err := resolveExactMatches(args, func(p string) ([]*discovery.GlobalWorktreeEntry, error) {
+			return discovery.FilterGlobalWorktrees(nonMainEntries, p), nil
+		}, func(e *discovery.GlobalWorktreeEntry) string { return e.Path })
+		if err != nil {
+			return err
+		}
+		toRemove = matched
 	} else {
 		// No pattern - show all in fuzzy finder
 		worktrees := discovery.ConvertToWorktreeModels(nonMainEntries, true)

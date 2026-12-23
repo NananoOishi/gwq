@@ -186,6 +186,9 @@ gwq remove
 # Delete by pattern
 gwq remove feature/old
 
+# Delete multiple worktrees at once (each pattern must match exactly one)
+gwq remove feature/old feature/done bugfix/stale
+
 # Also delete the branch
 gwq remove -b feature/completed
 
